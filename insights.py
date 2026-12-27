@@ -143,7 +143,7 @@ def generate_rule_based_insights(context: dict) -> str:
         "LOW": "Current conditions indicate low weather-delay risk.",
     }.get(weather_risk, "Marine conditions should be monitored before fixing ETA.")
     cargo_ticker = context.get("cargo_ticker", "cargo proxy")
-    forecast_model = str(context.get("forecast_model", "Ensemble (Avg 3)"))
+    forecast_model = str(context.get("forecast_model", "Global Freight Model"))
     baseline_comparison = (
         f"The {forecast_model} model beats"
         if context["beats_baseline"]
@@ -182,8 +182,8 @@ def generate_rule_based_insights(context: dict) -> str:
             f"{news_score:+.2f} across {news_article_count} headlines), "
             f"{disruption_count} disruption alerts.",
             "## Forecast Confidence Note\n"
-            f"- {baseline_comparison} the Naive Persistence Baseline: ensemble "
-            f"MAE {_usd(context['ensemble_mae'])} versus baseline MAE "
+            f"- {baseline_comparison} the Naive Persistence Baseline: global "
+            f"model MAE {_usd(context['global_model_mae'])} versus baseline MAE "
             f"{_usd(context['baseline_mae'])} per MT.\n"
             f"- Forecast risk is {context['risk_level']} with "
             f"{float(context['volatility_pct']):.2f}% 30-day volatility; "

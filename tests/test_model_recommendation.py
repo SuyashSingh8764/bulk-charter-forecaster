@@ -1,14 +1,28 @@
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OrdinalEncoder
 
+import model
 from model import (
+    CATEGORICAL_FEATURES,
     FEATURES,
+    NUMERIC_FEATURES,
+    ModelNotFoundError,
     _calculate_30d_return,
     _engineer_features,
     _prepare_history,
     _recommend_entry_signal,
+    load_trained_model,
+    train_and_forecast,
+    train_freight_model,
 )
 
 
@@ -144,6 +158,104 @@ class StationarizedFeatureTests(unittest.TestCase):
             changed_features.loc[
                 changed_features.index[-1], FEATURES
             ].to_numpy(dtype=float),
+        )
+
+
+class PersistedModelTests(unittest.TestCase):
+    def setUp(self):
+        rows = 200
+        index = np.arange(rows, dtype=float)
+        self.data = pd.DataFrame(
+            {
+                "Date": pd.date_range("2025-01-01", periods=rows),
+                "Freight_Rate": 100.0 + index + 4.0 * np.sin(index / 9.0),
+                "Congestion_Index": 0.25 + 0.05 * np.sin(index / 13.0),
+                "Demand_Index": 80.0 + index / 10.0,
+                "Bunker_Price": 70.0 + index / 20.0,
+                "USD_INR": 84.0 + index / 100.0,
+                "Copper_Price": 4.0 + index / 500.0,
+                "Cargo_Commodity": 200.0 + index / 3.0,
+                "origin": "Test origin",
+                "destination": "Paradip",
+                "vessel_type": "Panamax",
+                "cargo": "Thermal / Coking Coal",
+            }
+        )
+        load_trained_model.clear()
+
+    def tearDown(self):
+        load_trained_model.clear()
+
+    def test_inference_uses_persisted_bundle_without_refitting(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.object(
+                model, "MODEL_PATH", Path(temp_dir) / "global_freight_model.joblib"
+            ), patch.object(
+                model,
+                "_new_model_pipeline",
+                side_effect=self._small_pipeline,
+            ):
+                bundle = train_freight_model(self.data)
+                self.assertEqual(bundle["last_data_date"], "2025-07-19")
+                with patch.object(
+                    model,
+                    "_new_model_pipeline",
+                    side_effect=AssertionError("inference attempted to fit the model"),
+                ):
+                    result = train_and_forecast(
+                        self.data,
+                        horizon_days=7,
+                        origin="Unseen origin",
+                        destination="Paradip",
+                        vessel="Panamax",
+                        cargo="Thermal / Coking Coal",
+                    )
+
+        self.assertEqual(len(result["forecast_df"]), 7)
+        self.assertEqual(
+            result["metrics"]["Model"].tolist(),
+            ["Global Freight Model", "Naive Persistence Baseline"],
+        )
+        self.assertEqual(bundle["features"], model.FEATURE_COLS)
+        self.assertEqual(
+            bundle["model"].named_steps["preprocessor"].transformers[0][2],
+            CATEGORICAL_FEATURES,
+        )
+
+    def test_missing_model_raises_instead_of_retraining(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.object(
+                model, "MODEL_PATH", Path(temp_dir) / "global_freight_model.joblib"
+            ), patch.object(
+                model,
+                "train_freight_model",
+                side_effect=AssertionError("missing model triggered training"),
+            ):
+                with self.assertRaisesRegex(
+                    ModelNotFoundError, "Pre-trained global model not found"
+                ):
+                    load_trained_model()
+
+    @staticmethod
+    def _small_pipeline():
+        preprocessor = ColumnTransformer(
+            [
+                (
+                    "categorical",
+                    OrdinalEncoder(
+                        handle_unknown="use_encoded_value",
+                        unknown_value=-1,
+                    ),
+                    CATEGORICAL_FEATURES,
+                ),
+                ("numeric", "passthrough", NUMERIC_FEATURES),
+            ]
+        )
+        return Pipeline(
+            [
+                ("preprocessor", preprocessor),
+                ("regressor", DummyRegressor(strategy="mean")),
+            ]
         )
 
 

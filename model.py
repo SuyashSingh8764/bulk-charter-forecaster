@@ -1,17 +1,26 @@
 """Direct multi-horizon freight-rate forecasting and chronological evaluation."""
 
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
+import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
 from lightgbm import LGBMRegressor
-from sklearn.linear_model import Ridge
+from sklearn.compose import ColumnTransformer
 from sklearn.metrics import mean_absolute_error
 from sklearn.model_selection import TimeSeriesSplit
-from xgboost import XGBRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OrdinalEncoder
 
-from data_loader import CARGO_TYPES
+from data_loader import (
+    CARGO_TYPES,
+    INDIA_PORTS,
+    ORIGIN_PORTS,
+    VESSEL_TYPES,
+    load_bdi_data,
+)
 
 
 FEATURES = [
@@ -30,41 +39,75 @@ FEATURES = [
     "day_sin",
     "day_cos",
 ]
-FEATURE_COLUMNS = FEATURES
-MODEL_NAMES = ("XGBoost", "LightGBM", "Ridge")
+CATEGORICAL_FEATURES = ["origin", "destination", "vessel_type", "cargo"]
+NUMERIC_FEATURES = [*FEATURES, "horizon_days"]
+FEATURE_COLS = [*CATEGORICAL_FEATURES, *NUMERIC_FEATURES]
+FEATURE_COLUMNS = FEATURE_COLS
+FORECAST_MODEL_NAME = "Global Freight Model"
+MODEL_METRIC_NAMES = (FORECAST_MODEL_NAME, "Naive Persistence Baseline")
 REQUIRED_COLUMNS = ("Date", "Freight_Rate", "Congestion_Index", "Demand_Index")
 MACRO_DEFAULTS = {
     "Bunker_Price": 75.0,
     "USD_INR": 84.0,
     "Copper_Price": 4.2,
 }
+MODEL_DIRECTORY = Path(__file__).resolve().parent / "models"
+MODEL_PATH = MODEL_DIRECTORY / "global_freight_model.joblib"
+FORECAST_HORIZONS = (7, 30, 60, 90)
 
 
-def _new_models() -> Dict[str, Any]:
-    """Create fresh, reproducible estimators for a fit or validation fold."""
-    return {
-        "XGBoost": XGBRegressor(
-            n_estimators=80,
-            max_depth=4,
-            learning_rate=0.04,
-            subsample=0.9,
-            colsample_bytree=0.9,
-            objective="reg:squarederror",
-            random_state=42,
-            n_jobs=-1,
-        ),
-        "LightGBM": LGBMRegressor(
-            n_estimators=80,
-            learning_rate=0.04,
-            max_depth=-1,
-            num_leaves=15,
-            min_child_samples=5,
-            verbosity=-1,
-            random_state=42,
-            n_jobs=-1,
-        ),
-        "Ridge": Ridge(alpha=10.0),
-    }
+class ModelNotFoundError(FileNotFoundError):
+    """Raised when the saved global freight model is missing."""
+
+
+def configured_series_specs() -> List[Dict[str, str]]:
+    """Return each configured freight series once for global-model training."""
+    return [
+        {
+            "origin": origin,
+            "destination": destination,
+            "vessel_type": vessel,
+            "cargo": cargo,
+        }
+        for origin in ORIGIN_PORTS
+        for destination in INDIA_PORTS
+        for vessel in VESSEL_TYPES
+        for cargo in CARGO_TYPES
+    ]
+
+
+def _new_model_pipeline() -> Pipeline:
+    preprocessor = ColumnTransformer(
+        [
+            (
+                "categorical",
+                OrdinalEncoder(
+                    handle_unknown="use_encoded_value",
+                    unknown_value=-1,
+                ),
+                CATEGORICAL_FEATURES,
+            ),
+            ("numeric", "passthrough", NUMERIC_FEATURES),
+        ]
+    )
+    return Pipeline(
+        [
+            ("preprocessor", preprocessor),
+            (
+                "regressor",
+                LGBMRegressor(
+                    n_estimators=80,
+                    learning_rate=0.04,
+                    max_depth=-1,
+                    num_leaves=15,
+                    min_child_samples=5,
+                    verbosity=-1,
+                    random_state=42,
+                    n_jobs=-1,
+                ),
+            ),
+        ]
+    )
 
 
 def _prepare_history(data: pd.DataFrame) -> pd.DataFrame:
@@ -157,6 +200,94 @@ def _engineer_features(history: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def build_global_training_data(
+    csv_path: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, int, Dict[str, str]], None]] = None,
+) -> pd.DataFrame:
+    """Load every configured route/vessel/cargo series for one global model."""
+    data_path = csv_path or str(Path(__file__).resolve().with_name("freightdata.csv"))
+    specs = configured_series_specs()
+    histories = []
+    for index, spec in enumerate(specs, start=1):
+        history, _ = load_bdi_data(
+            spec["origin"],
+            spec["destination"],
+            spec["vessel_type"],
+            cargo=spec["cargo"],
+            csv_path=data_path,
+            horizon_days=30,
+        )
+        for column, value in spec.items():
+            history[column] = value
+        histories.append(history)
+        if progress_callback is not None:
+            progress_callback(index, len(specs), spec)
+
+    combined = pd.concat(histories, ignore_index=True)
+    for column in CATEGORICAL_FEATURES:
+        combined[column] = combined[column].astype("category")
+    return combined
+
+
+def _prepare_global_supervised_data(histories: pd.DataFrame) -> pd.DataFrame:
+    missing = [
+        column
+        for column in CATEGORICAL_FEATURES
+        if column not in histories.columns
+    ]
+    if missing:
+        raise ValueError(
+            "Global training data is missing categorical columns: "
+            + ", ".join(missing)
+        )
+
+    samples = []
+    for category_values, series in histories.groupby(
+        CATEGORICAL_FEATURES, sort=False, observed=True
+    ):
+        history = _prepare_history(series)
+        features = _engineer_features(history)
+        targets = history.loc[:, ["Date", "Freight_Rate"]].copy()
+        for horizon_days in FORECAST_HORIZONS:
+            horizon_targets = targets.loc[:, ["Date", "Freight_Rate"]].copy()
+            horizon_targets["Target_Date"] = horizon_targets["Date"].shift(
+                -horizon_days
+            )
+            horizon_targets["Target_Rate"] = horizon_targets["Freight_Rate"].shift(
+                -horizon_days
+            )
+            horizon_targets["Target_Delta"] = (
+                horizon_targets["Target_Rate"] - horizon_targets["Freight_Rate"]
+            )
+            supervised = (
+                features.merge(
+                    horizon_targets.loc[
+                        :, ["Date", "Target_Date", "Target_Rate", "Target_Delta"]
+                    ],
+                    on="Date",
+                    how="inner",
+                    validate="one_to_one",
+                )
+                .dropna(subset=["Target_Date", "Target_Rate", "Target_Delta"])
+                .sort_values("Date")
+                .reset_index(drop=True)
+            )
+            if supervised.empty:
+                continue
+            for column, value in zip(CATEGORICAL_FEATURES, category_values):
+                supervised[column] = value
+            supervised["horizon_days"] = horizon_days
+            samples.append(supervised)
+
+    if not samples:
+        raise ValueError("Global training data contains no valid forecast targets")
+    combined = pd.concat(samples, ignore_index=True)
+    combined["horizon_days"] = combined["horizon_days"].astype("int16")
+    for column in CATEGORICAL_FEATURES:
+        combined[column] = combined[column].astype("category")
+    return combined
+
+
 def _mean_absolute_percentage_error(
     actual: np.ndarray, predicted: np.ndarray
 ) -> float:
@@ -169,13 +300,150 @@ def _mean_absolute_percentage_error(
     )
 
 
-def _ensemble_predictions(
-    estimators: Dict[str, Any], features: pd.DataFrame
-) -> np.ndarray:
-    return np.mean(
-        np.vstack([estimator.predict(features) for estimator in estimators.values()]),
-        axis=0,
+def train_freight_model(data: pd.DataFrame) -> Dict[str, Any]:
+    """Validate, fit, and persist the single global freight model."""
+    supervised = _prepare_global_supervised_data(data)
+    target_dates = np.sort(supervised["Target_Date"].unique())
+    if len(target_dates) < 12:
+        raise ValueError("Not enough unique target dates for global model training")
+    split_at = int(len(target_dates) * 0.85)
+    if split_at <= 0 or split_at >= len(target_dates):
+        raise ValueError("Not enough observations for an 85/15 chronological split")
+    cutoff_date = target_dates[split_at]
+    training = supervised.loc[supervised["Target_Date"] < cutoff_date]
+    holdout = supervised.loc[supervised["Target_Date"] >= cutoff_date]
+    if training.empty or holdout.empty:
+        raise ValueError("Not enough observations for an 85/15 chronological split")
+
+    training_dates = target_dates[:split_at]
+    if len(training_dates) < 4:
+        raise ValueError("Not enough dates for 3-fold walk-forward validation")
+    fold_actuals: List[np.ndarray] = []
+    fold_predictions: List[np.ndarray] = []
+    fold_baselines: List[np.ndarray] = []
+    splitter = TimeSeriesSplit(n_splits=3)
+    for training_indices, validation_indices in splitter.split(training_dates):
+        fold_cutoff = training_dates[training_indices[-1]]
+        validation_dates = training_dates[validation_indices]
+        fold_training = supervised.loc[
+            supervised["Target_Date"] <= fold_cutoff
+        ]
+        validation = supervised.loc[
+            supervised["Target_Date"].isin(validation_dates)
+        ]
+        estimator = _new_model_pipeline()
+        estimator.fit(
+            fold_training.loc[:, FEATURE_COLS],
+            fold_training["Target_Delta"].to_numpy(dtype=float),
+        )
+        predictions = (
+            validation["Freight_Rate"].to_numpy(dtype=float)
+            + estimator.predict(validation.loc[:, FEATURE_COLS])
+        )
+        fold_actuals.append(validation["Target_Rate"].to_numpy(dtype=float))
+        fold_predictions.append(predictions)
+        fold_baselines.append(validation["Freight_Rate"].to_numpy(dtype=float))
+
+    walk_forward_actual = np.concatenate(fold_actuals)
+    walk_forward_prediction = np.concatenate(fold_predictions)
+    walk_forward_baseline = np.concatenate(fold_baselines)
+
+    validation_model = _new_model_pipeline()
+    validation_model.fit(
+        training.loc[:, FEATURE_COLS],
+        training["Target_Delta"].to_numpy(dtype=float),
     )
+    holdout_prediction = (
+        holdout["Freight_Rate"].to_numpy(dtype=float)
+        + validation_model.predict(holdout.loc[:, FEATURE_COLS])
+    )
+    holdout_actual = holdout["Target_Rate"].to_numpy(dtype=float)
+    holdout_baseline = holdout["Freight_Rate"].to_numpy(dtype=float)
+    walk_forward_mae = {
+        FORECAST_MODEL_NAME: mean_absolute_error(
+            walk_forward_actual, walk_forward_prediction
+        ),
+        "Naive Persistence Baseline": mean_absolute_error(
+            walk_forward_actual, walk_forward_baseline
+        ),
+    }
+    holdout_mae = {
+        FORECAST_MODEL_NAME: mean_absolute_error(holdout_actual, holdout_prediction),
+        "Naive Persistence Baseline": mean_absolute_error(
+            holdout_actual, holdout_baseline
+        ),
+    }
+    holdout_mape = {
+        FORECAST_MODEL_NAME: _mean_absolute_percentage_error(
+            holdout_actual, holdout_prediction
+        ),
+        "Naive Persistence Baseline": _mean_absolute_percentage_error(
+            holdout_actual, holdout_baseline
+        ),
+    }
+    metrics = pd.DataFrame(
+        {
+            "Model": list(MODEL_METRIC_NAMES),
+            "Walk-Forward MAE ($/MT)": [
+                walk_forward_mae[name] for name in MODEL_METRIC_NAMES
+            ],
+            "Holdout MAE ($/MT)": [
+                holdout_mae[name] for name in MODEL_METRIC_NAMES
+            ],
+            "Holdout MAPE (%)": [
+                holdout_mape[name] for name in MODEL_METRIC_NAMES
+            ],
+            "Accuracy (%)": [
+                round(100.0 - holdout_mape[name], 2)
+                for name in MODEL_METRIC_NAMES
+            ],
+        }
+    )
+
+    trained_model = _new_model_pipeline()
+    trained_model.fit(
+        supervised.loc[:, FEATURE_COLS],
+        supervised["Target_Delta"].to_numpy(dtype=float),
+    )
+    bundle = {
+        "model": trained_model,
+        "features": FEATURE_COLS,
+        "metrics": metrics.to_dict(orient="list"),
+        "trained_at": str(pd.Timestamp.now().date()),
+        "last_data_date": str(pd.to_datetime(data["Date"]).max().date()),
+    }
+    MODEL_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, MODEL_PATH)
+    return bundle
+
+
+@st.cache_resource(show_spinner=False)
+def load_trained_model(
+    _training_data: Optional[pd.DataFrame] = None,
+) -> Dict[str, Any]:
+    """Load the global model; rebuild it if an existing pickle cannot be decoded."""
+    try:
+        return joblib.load(MODEL_PATH)
+    except FileNotFoundError as error:
+        raise ModelNotFoundError(
+            "Pre-trained global model not found. Click 'Update / Retrain Model' "
+            "in Model Maintenance."
+        ) from error
+    except (TypeError, ValueError, KeyError, AttributeError):
+        st.warning(
+            "The saved global model could not be loaded with this environment; "
+            "retraining it for compatibility."
+        )
+        training_data = (
+            _training_data
+            if _training_data is not None
+            else build_global_training_data()
+        )
+        return train_freight_model(training_data)
+
+
+def metrics_frame(bundle: Dict[str, Any]) -> pd.DataFrame:
+    return pd.DataFrame(bundle["metrics"])
 
 
 def _recommend_entry_signal(
@@ -250,7 +518,6 @@ def _calculate_30d_return(series: pd.Series) -> float:
     return float(result) if np.isfinite(result) else 0.0
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def train_and_forecast(
     data: pd.DataFrame,
     horizon_days: int = 30,
@@ -264,175 +531,35 @@ def train_and_forecast(
     congestion_idx: Optional[float] = None,
     demurrage_exposure_pct: float = 0.0,
 ) -> Dict[str, Any]:
-    """Train direct horizon models, evaluate chronologically, and project a rate path."""
-    if horizon_days not in (7, 30, 60, 90):
+    """Load a pre-trained model and project a rate path from latest features."""
+    if horizon_days not in FORECAST_HORIZONS:
         raise ValueError("horizon_days must be 7, 30, 60, or 90")
     if cargo not in CARGO_TYPES:
         raise ValueError(f"Unknown cargo type: {cargo}")
     if not origin or not destination or not vessel:
         raise ValueError("origin, destination, and vessel are required")
+
     if preferred_vessel is not None and preferred_vessel != vessel:
         raise ValueError("vessel and preferred_vessel must match")
 
     history = _prepare_history(data)
     feature_data = _engineer_features(history)
-    target_data = history.loc[:, ["Date", "Freight_Rate"]].copy()
-    target_data["Target_Date"] = target_data["Date"].shift(-horizon_days)
-    target_data["Target_Rate"] = target_data["Freight_Rate"].shift(-horizon_days)
-    target_data["Target_Delta"] = (
-        target_data["Target_Rate"] - target_data["Freight_Rate"]
+    bundle = load_trained_model()
+    metrics = metrics_frame(bundle)
+    holdout_mae = dict(
+        zip(metrics["Model"], metrics["Holdout MAE ($/MT)"].astype(float))
     )
-    supervised = (
-        feature_data.merge(
-            target_data.loc[
-                :, ["Date", "Target_Date", "Target_Rate", "Target_Delta"]
-            ],
-            on="Date",
-            how="inner",
-            validate="one_to_one",
-        )
-        .dropna(subset=["Target_Date", "Target_Rate", "Target_Delta"])
-        .sort_values("Date")
-        .reset_index(drop=True)
-    )
-
-    if len(supervised) < 12:
-        raise ValueError(
-            "Not enough observations for the selected direct forecast horizon; "
-            "provide more daily history."
-        )
-    split_at = int(len(supervised) * 0.85)
-    if split_at <= 0 or split_at >= len(supervised):
-        raise ValueError("Not enough observations for an 85/15 chronological split")
-    target_cutoff = supervised.loc[split_at, "Target_Date"]
-    training = supervised.loc[supervised["Target_Date"] < target_cutoff].reset_index(
-        drop=True
-    )
-    holdout = supervised.loc[supervised["Target_Date"] >= target_cutoff].reset_index(
-        drop=True
-    )
-    if training.empty or holdout.empty:
-        raise ValueError("Not enough observations for an 85/15 chronological split")
-
-    splitter = TimeSeriesSplit(n_splits=3)
-    fold_actuals: List[np.ndarray] = []
-    fold_predictions: Dict[str, List[np.ndarray]] = {
-        name: [] for name in MODEL_NAMES
-    }
-    fold_baselines: List[np.ndarray] = []
-    try:
-        folds = list(splitter.split(training))
-    except ValueError as error:
-        raise ValueError(
-            "Not enough training observations for 3-fold walk-forward validation"
-        ) from error
-
-    for train_indices, validation_indices in folds:
-        validation = training.iloc[validation_indices]
-        first_validation_date = validation["Date"].iloc[0]
-        fold_training = training.iloc[train_indices]
-        fold_training = fold_training.loc[
-            fold_training["Target_Date"] < first_validation_date
-        ]
-        if fold_training.empty:
-            raise ValueError(
-                "Not enough history for 3-fold validation after purging "
-                "overlapping forecast-horizon targets"
-            )
-
-        x_fold_train = fold_training.loc[:, FEATURES]
-        y_fold_train = fold_training["Target_Delta"].to_numpy(dtype=float)
-        x_validation = validation.loc[:, FEATURES]
-        validation_current_rates = validation["Freight_Rate"].to_numpy(dtype=float)
-        fold_actuals.append(validation["Target_Rate"].to_numpy(dtype=float))
-        fold_baselines.append(validation["Freight_Rate"].to_numpy(dtype=float))
-        for name, estimator in _new_models().items():
-            estimator.fit(x_fold_train, y_fold_train)
-            fold_predictions[name].append(
-                validation_current_rates + estimator.predict(x_validation)
-            )
-
-    actual_walk_forward = np.concatenate(fold_actuals)
-    walk_forward_mae = {
-        name: mean_absolute_error(
-            actual_walk_forward, np.concatenate(fold_predictions[name])
-        )
-        for name in MODEL_NAMES
-    }
-    ensemble_walk_forward = np.mean(
-        np.vstack(
-            [
-                np.concatenate(fold_predictions[name])
-                for name in MODEL_NAMES
-            ]
-        ),
-        axis=0,
-    )
-    walk_forward_mae["Ensemble (Avg 3)"] = mean_absolute_error(
-        actual_walk_forward, ensemble_walk_forward
-    )
-    walk_forward_mae["Naive Persistence Baseline"] = mean_absolute_error(
-        actual_walk_forward, np.concatenate(fold_baselines)
-    )
-
-    x_train = training.loc[:, FEATURES]
-    y_train = training["Target_Delta"].to_numpy(dtype=float)
-    x_holdout = holdout.loc[:, FEATURES]
-    y_holdout = holdout["Target_Rate"].to_numpy(dtype=float)
-    holdout_current_rates = holdout["Freight_Rate"].to_numpy(dtype=float)
-    holdout_predictions: Dict[str, np.ndarray] = {}
-    for name, estimator in _new_models().items():
-        estimator.fit(x_train, y_train)
-        holdout_predictions[name] = (
-            holdout_current_rates + estimator.predict(x_holdout)
-        )
-    holdout_predictions["Ensemble (Avg 3)"] = np.mean(
-        np.vstack([holdout_predictions[name] for name in MODEL_NAMES]),
-        axis=0,
-    )
-    holdout_predictions["Naive Persistence Baseline"] = holdout[
-        "Freight_Rate"
-    ].to_numpy(dtype=float)
-
-    model_order = [
-        *MODEL_NAMES,
-        "Ensemble (Avg 3)",
-        "Naive Persistence Baseline",
-    ]
-    holdout_mae = {
-        name: mean_absolute_error(y_holdout, holdout_predictions[name])
-        for name in model_order
-    }
-    holdout_mape = {
-        name: _mean_absolute_percentage_error(y_holdout, holdout_predictions[name])
-        for name in model_order
-    }
-    metrics = pd.DataFrame(
-        {
-            "Model": model_order,
-            "Walk-Forward MAE ($/MT)": [
-                walk_forward_mae[name] for name in model_order
-            ],
-            "Holdout MAE ($/MT)": [holdout_mae[name] for name in model_order],
-            "Holdout MAPE (%)": [holdout_mape[name] for name in model_order],
-            "Accuracy (%)": [
-                round(100.0 - holdout_mape[name], 2) for name in model_order
-            ],
-        }
-    )
-
-    final_training = supervised
-    final_models = _new_models()
-    x_final = final_training.loc[:, FEATURES]
-    y_final = final_training["Target_Delta"].to_numpy(dtype=float)
-    for estimator in final_models.values():
-        estimator.fit(x_final, y_final)
-
-    latest_features = feature_data.loc[:, FEATURES].tail(1)
+    latest_features = feature_data.loc[:, FEATURES].tail(1).copy()
+    latest_features["origin"] = origin
+    latest_features["destination"] = destination
+    latest_features["vessel_type"] = vessel
+    latest_features["cargo"] = cargo
+    latest_features["horizon_days"] = horizon_days
+    latest_features = latest_features.loc[:, bundle["features"]]
     current_rate = float(history["Freight_Rate"].iloc[-1])
-    forecast_model = "Ridge"
+    forecast_model = FORECAST_MODEL_NAME
     forecast_target_delta = float(
-        final_models[forecast_model].predict(latest_features)[0]
+        bundle["model"].predict(latest_features)[0]
     )
     forecast_target_rate = current_rate + forecast_target_delta
     forecast_mae = float(holdout_mae[forecast_model])

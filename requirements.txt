@@ -1,8 +1,9 @@
 streamlit
 pandas
-numpy
+numpy==2.5.2
 plotly
-scikit-learn
+scikit-learn==1.9.0
+joblib==1.6.0
 xgboost
 lightgbm
 yfinance

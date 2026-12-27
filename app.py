@@ -13,6 +13,7 @@ from data_loader import (
     CARGO_TYPES,
     INDIA_PORTS,
     ORIGIN_PORTS,
+    VESSEL_TYPES,
     fetch_port_weather,
     load_bdi_data,
 )
@@ -28,9 +29,10 @@ from optimizer import (
 DATA_PATH = Path(__file__).resolve().with_name("freightdata.csv")
 
 st.set_page_config(
-    page_title="Bulk charter forecaster",
+    page_title="Maritime Command Desk",
     page_icon=":material/directions_boat:",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
 
@@ -61,12 +63,93 @@ def _format_usd(value: float) -> str:
     return f"${value:,.0f}"
 
 
+def _render_model_maintenance() -> None:
+    from model import (
+        MODEL_PATH,
+        build_global_training_data,
+        load_trained_model,
+        metrics_frame,
+        train_freight_model,
+    )
+
+    global_model_name = MODEL_PATH.stem
+    loaded_metadata = st.session_state.get("loaded_model_metadata", {})
+    if loaded_metadata.get("model_name") == global_model_name:
+        st.caption(
+            f"Loaded model trained: {loaded_metadata['trained_at']} | "
+            f"Last data date: {loaded_metadata['last_data_date']}"
+        )
+    else:
+        st.caption("No global model has been loaded yet.")
+    st.caption(
+        "One global model is shared across routes, vessels, cargo types, "
+        "and forecast horizons."
+    )
+
+    retrain_selected = st.button(
+        "Update / Retrain Selected Model",
+        key="retrain_selected_model",
+        width="stretch",
+    )
+    retrain_all = st.button(
+        "Update All Models",
+        key="retrain_all_models",
+        width="stretch",
+    )
+    if retrain_selected or retrain_all:
+        progress = st.progress(0.0, text="Preparing global training data...")
+
+        def update_training_progress(index: int, total: int, spec: dict) -> None:
+            progress.progress(
+                index / total,
+                text=(
+                    f"Loading series {index:,} of {total:,}: "
+                    f"{spec['origin']} to {spec['destination']}"
+                ),
+            )
+
+        try:
+            training_data = build_global_training_data(
+                str(DATA_PATH),
+                progress_callback=update_training_progress,
+            )
+            progress.progress(0.95, text="Fitting the global freight model...")
+            bundle = train_freight_model(training_data)
+            st.cache_resource.clear()
+            bundle = load_trained_model()
+            st.session_state["loaded_model_metadata"] = {
+                "model_name": global_model_name,
+                "trained_at": bundle["trained_at"],
+                "last_data_date": bundle["last_data_date"],
+            }
+            metrics = metrics_frame(bundle)
+            model_metrics = metrics.loc[
+                metrics["Model"].eq("Global Freight Model")
+            ].iloc[0]
+            progress.progress(1.0, text="Global model refreshed.")
+            st.success(
+                f"Global model updated. Last data date: "
+                f"{bundle['last_data_date']} | "
+                f"Accuracy: {model_metrics['Accuracy (%)']:.2f}% | "
+                f"MAE: ${model_metrics['Holdout MAE ($/MT)']:.2f}/MT"
+            )
+        except (KeyError, OSError, ValueError) as error:
+            st.error(f"Unable to retrain the global model: {error}")
+
+    st.caption(
+        "On Streamlit Community Cloud, in-app updates persist only for the "
+        "active container. To make them permanent across restarts, run "
+        "`py train_models.py` locally and push `models/` to GitHub."
+    )
+
+
 def _compute_voyage_results(params: dict) -> dict:
-    from model import train_and_forecast
+    from model import MODEL_PATH, load_trained_model, train_and_forecast
 
     origin = params["origin"]
     destination = params["destination"]
     cargo = params["cargo"]
+    vessel_type = params["vessel_type"]
     cargo_mt = params["cargo_mt"]
     horizon_days = params["horizon_days"]
 
@@ -81,7 +164,7 @@ def _compute_voyage_results(params: dict) -> dict:
         delay_multiplier=weather["delay_multiplier"],
     )
     selected_vessel = get_preferred_vessel(reference_vessels)
-    preferred_vessel = selected_vessel or "Panamax"
+    preferred_vessel = vessel_type
     reference_cost = reference_vessels.loc[
         reference_vessels["Vessel"].eq(preferred_vessel)
     ].iloc[0]
@@ -110,6 +193,12 @@ def _compute_voyage_results(params: dict) -> dict:
         congestion_idx=float(market_data["Congestion_Index"].iloc[-1]),
         demurrage_exposure_pct=demurrage_exposure_pct,
     )
+    active_bundle = load_trained_model()
+    st.session_state["loaded_model_metadata"] = {
+        "model_name": MODEL_PATH.stem,
+        "trained_at": active_bundle["trained_at"],
+        "last_data_date": active_bundle["last_data_date"],
+    }
     vessel_results = evaluate_vessels(
         origin,
         destination,
@@ -138,47 +227,64 @@ def _compute_voyage_results(params: dict) -> dict:
     }
 
 
-st.title("Bulk charter forecaster", icon=":material/directions_boat:")
-st.caption(
-    "Dry-bulk freight outlook and vessel suitability for East Coast India ports"
-)
+st.caption("FREIGHT OPERATIONS  /  EAST COAST INDIA")
+st.title("Maritime Command Desk", icon=":material/directions_boat:")
+st.caption("Bulk freight signals, voyage economics, and vessel suitability")
 
 origin_options = list(ORIGIN_PORTS)
 destination_options = list(INDIA_PORTS)
 cargo_options = list(CARGO_TYPES)
+vessel_options = list(VESSEL_TYPES)
 saved_params = st.session_state.get("voyage_params", {})
 
-with st.sidebar:
-    st.subheader("Voyage inputs")
+with st.container(border=True):
+    st.caption("VOYAGE CONTROLS")
     with st.form("voyage_form"):
-        origin = st.selectbox(
-            "Origin port / country",
+        col1, col2, col3, col4, col5 = st.columns(
+            [2, 2, 1.5, 1.5, 1.2],
+            vertical_alignment="bottom",
+        )
+        origin = col1.selectbox(
+            "Origin",
             options=origin_options,
             index=origin_options.index(
                 saved_params.get("origin", origin_options[0])
             ),
             key="voyage_origin",
         )
-        destination = st.selectbox(
-            "East Coast Indian port",
+        destination = col2.selectbox(
+            "Destination",
             options=destination_options,
             index=destination_options.index(
                 saved_params.get("destination", "Paradip")
             ),
             key="voyage_destination",
         )
-        cargo = st.selectbox(
-            "Cargo type",
+        vessel_type = col3.selectbox(
+            "Vessel type",
+            options=vessel_options,
+            index=vessel_options.index(
+                saved_params.get("vessel_type", "Panamax")
+            ),
+            key="voyage_vessel_type",
+        )
+        cargo = col4.selectbox(
+            "Cargo",
             options=cargo_options,
             index=cargo_options.index(
                 saved_params.get("cargo", cargo_options[0])
             ),
             key="voyage_cargo",
         )
-        st.caption(
-            "Dry bulk only — oil/liquid bulk uses separate tanker indices (BDTI/BCTI)."
+        submitted = col5.form_submit_button(
+            "Run Forecast",
+            type="primary",
+            width="content",
+            key="generate_results",
         )
-        cargo_mt = st.number_input(
+
+        volume_column, horizon_column, guidance_column = st.columns([1, 1, 3])
+        cargo_mt = volume_column.number_input(
             "Cargo volume (MT)",
             min_value=15_000,
             max_value=300_000,
@@ -186,24 +292,23 @@ with st.sidebar:
             step=5_000,
             key="voyage_cargo_mt",
         )
-        horizon_days = st.selectbox(
+        horizon_days = horizon_column.selectbox(
             "Forecast horizon",
             options=(7, 30, 60, 90),
             format_func=lambda days: f"{days} days",
             index=(7, 30, 60, 90).index(saved_params.get("horizon_days", 30)),
             key="voyage_horizon",
         )
-        submitted = st.form_submit_button(
-            "Generate Results",
-            type="primary",
-            width="stretch",
-            key="generate_results",
+        guidance_column.caption(
+            "Dry bulk only — oil/liquid bulk uses separate tanker indices "
+            "(BDTI/BCTI)."
         )
 
 if submitted:
     params = {
         "origin": origin,
         "destination": destination,
+        "vessel_type": vessel_type,
         "cargo": cargo,
         "cargo_mt": cargo_mt,
         "horizon_days": horizon_days,
@@ -215,21 +320,54 @@ if submitted:
         with st.spinner("Loading forecast & live market data..."):
             st.session_state["results"] = _compute_voyage_results(params)
         st.session_state.pop("voyage_error", None)
+    except FileNotFoundError:
+        st.session_state["voyage_error"] = (
+            "Pre-trained model not found. Click 'Update / Retrain Model' in Model Maintenance."
+        )
     except (KeyError, OSError, ValueError, pd.errors.ParserError) as error:
         st.session_state["voyage_error"] = str(error)
 
 results = st.session_state.get("results")
 if results is None:
     if error := st.session_state.get("voyage_error"):
-        st.error(
-            f"Unable to build the freight outlook: {error}",
-            icon=":material/error:",
-        )
+        if error.startswith("Pre-trained model not found."):
+            st.error(error)
+        else:
+            st.error(
+                f"Unable to build the freight outlook: {error}",
+                icon=":material/error:",
+            )
     else:
         st.info(
-            "Configure your voyage parameters in the sidebar and click "
-            "**Generate Results** to run the forecast."
+            "Set your voyage controls above and click **Run Forecast** to "
+            "build the freight outlook."
         )
+    (
+        initial_forecast_tab,
+        initial_vessel_tab,
+        initial_accuracy_tab,
+        initial_risk_tab,
+        initial_maintenance_tab,
+    ) = st.tabs(
+        [
+            "Forecast Data Table",
+            "Vessel Type Optimization",
+            "Backtest / Model Accuracy",
+            "Idle & Risk Mitigation",
+            "Model Maintenance",
+        ],
+        key="dashboard_tabs",
+    )
+    for empty_tab in (
+        initial_forecast_tab,
+        initial_vessel_tab,
+        initial_accuracy_tab,
+        initial_risk_tab,
+    ):
+        with empty_tab:
+            st.caption("Run a forecast to populate this section.")
+    with initial_maintenance_tab:
+        _render_model_maintenance()
     st.stop()
 
 voyage_params = st.session_state["voyage_params"]
@@ -256,18 +394,8 @@ if source_label == "Local CSV":
     source_name = DATA_PATH.name
 else:
     source_name = source_label
-st.caption(
-    f"Source: {source_name} | {len(market_data):,} daily rows | "
-    f"yfinance macro proxies: {macro_status} | Weather: {weather['status']}"
-)
-st.caption(
-    f"Route: {origin} to {destination} | {cargo} | {cargo_mt:,.0f} MT | "
-    f"{horizon_days}-day outlook"
-)
 
-recommended_vessel = (
-    preferred_vessel if selected_vessel is not None else "Panamax (fallback)"
-)
+recommended_vessel = preferred_vessel
 idle_status = idle_advice["status"]
 weather_risk_rank = {"LOW": 0, "MODERATE": 1, "HIGH": 2}
 combined_risk = max(
@@ -275,15 +403,14 @@ combined_risk = max(
     key=weather_risk_rank.get,
 )
 
-st.subheader("Executive outlook")
-first_row = st.columns(3)
-first_row[0].metric(
+metric_columns = st.columns(4)
+metric_columns[0].metric(
     "Current est. spot rate",
     f"${forecast_result['current_rate']:,.2f}/MT",
     border=True,
     height="stretch",
 )
-first_row[1].metric(
+metric_columns[1].metric(
     "Average forecast rate",
     f"${forecast_result['avg_future_rate']:,.2f}/MT",
     delta=f"{forecast_result['pct_change']:+.2f}%",
@@ -291,27 +418,13 @@ first_row[1].metric(
     border=True,
     height="stretch",
 )
-first_row[2].metric(
+metric_columns[2].metric(
     "Market entry timing",
     forecast_result["entry_signal"],
     border=True,
     height="stretch",
 )
-
-second_row = st.columns(3)
-second_row[0].metric(
-    "Auto-selected vessel",
-    recommended_vessel,
-    delta=(
-        "Compatible"
-        if selected_vessel is not None
-        else "No compatible vessel; fallback"
-    ),
-    delta_color="off",
-    border=True,
-    height="stretch",
-)
-second_row[1].metric(
+metric_columns[3].metric(
     "Risk level",
     combined_risk,
     delta=(
@@ -322,86 +435,8 @@ second_row[1].metric(
     border=True,
     height="stretch",
 )
-second_row[2].metric(
-    "Idle scenario status",
-    idle_status,
-    border=True,
-    height="stretch",
-)
 
-st.subheader("Recommended action")
-action_context = (
-    f"Route: {origin} to {destination} | Cargo: {cargo} | "
-    f"Cargo commodity 30-day change: "
-    f"{forecast_result['cargo_30d_ret']:+.2f}% | "
-    f"Bunker 30-day change: {forecast_result['bunker_30d_ret']:+.2f}% | "
-    f"Port congestion: {forecast_result['congestion_idx']:.0%} | "
-    f"Weather risk: {weather['weather_risk']}.\n\n"
-)
-weather_notice = (
-    f" Open-Meteo indicates {weather['weather_risk'].lower()} weather risk; "
-    "confirm safe routing and allow schedule slack."
-    if weather["weather_risk"] in {"HIGH", "MODERATE"}
-    else ""
-)
-if forecast_result["entry_signal"].startswith("LOCK IN / HEDGE"):
-    st.success(
-        action_context
-        + "Consider fixing cover now. "
-        + forecast_result["entry_reason"]
-        + weather_notice,
-        title=forecast_result["entry_signal"],
-        icon=":material/trending_up:",
-    )
-elif forecast_result["entry_signal"].startswith("FAVOR SPOT EXPOSURE"):
-    st.info(
-        action_context
-        + "Favor spot exposure and defer longer-dated cover where operationally "
-        "acceptable. "
-        + forecast_result["entry_reason"]
-        + weather_notice,
-        title=forecast_result["entry_signal"],
-        icon=":material/trending_down:",
-    )
-else:
-    st.info(
-        action_context
-        + "Consider a 50/50 split between contract and spot cover to balance "
-        "rate exposure. "
-        + forecast_result["entry_reason"]
-        + weather_notice,
-        title=forecast_result["entry_signal"],
-        icon=":material/balance:",
-    )
-
-spot_exposure = forecast_result["current_rate"] * cargo_mt
-forecast_spot_exposure = forecast_result["avg_future_rate"] * cargo_mt
-exposure_change = forecast_spot_exposure - spot_exposure
-st.markdown("**Contract vs. spot exposure for selected cargo**")
-exposure_columns = st.columns(3)
-exposure_columns[0].metric(
-    "Contract at current estimate",
-    _format_usd(spot_exposure),
-    border=True,
-)
-exposure_columns[1].metric(
-    "Spot at average forecast",
-    _format_usd(forecast_spot_exposure),
-    border=True,
-)
-exposure_columns[2].metric(
-    "Forecast exposure change",
-    f"{'-' if exposure_change < 0 else '+'}{_format_usd(abs(exposure_change))}",
-    delta="Forecast minus current contract",
-    delta_color="off",
-    border=True,
-)
-st.caption(
-    "Exposure is an indicative rate multiplied by cargo; it excludes port, fuel, "
-    "financing, and other voyage costs."
-)
-
-st.subheader("Freight-rate outlook")
+left_col, right_col = st.columns([0.65, 0.35], gap="large")
 chart_start = market_data["Date"].max() - pd.Timedelta(days=180)
 historical = market_data.loc[
     market_data["Date"] >= chart_start, ["Date", "Freight_Rate"]
@@ -454,7 +489,7 @@ figure.add_trace(
             *forecast_df["Forecast_Rate"].astype(float).tolist(),
         ],
         mode="lines",
-        name="Ensemble forecast",
+        name="Global model forecast",
         line={"dash": "dash", "width": 2.5},
         hovertemplate="%{x|%d %b %Y}<br>$%{y:,.2f}/MT<extra></extra>",
     )
@@ -465,14 +500,6 @@ figure.update_layout(
     hovermode="x unified",
     legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0},
     margin={"l": 10, "r": 10, "t": 30, "b": 10},
-)
-st.plotly_chart(
-    figure,
-    width="stretch",
-    alt=(
-        f"Historical freight rate over the last 180 days and a dashed "
-        f"{horizon_days}-day ensemble forecast with its holdout-MAE range"
-    ),
 )
 
 selected_reference = reference_vessels.loc[
@@ -496,27 +523,27 @@ for _, row in reference_vessels.iterrows():
         )
     rejected_vessels.append({"vessel": row["Vessel"], "reason": reason})
 
-if selected_vessel is None:
+if selected_reference["Compatible"] != "YES":
     vessel_rationale = (
-        "No vessel met the origin and destination limits; Panamax is shown as "
-        f"a fallback, with constraints: {selected_reference['Constraint Issues']}."
+        f"{preferred_vessel} is not compatible with this route: "
+        f"{selected_reference['Constraint Issues']}."
     )
 elif selected_reference["Cargo Fit"] == "YES":
     vessel_rationale = (
-        f"{preferred_vessel} was auto-selected as the highest-ranked compatible "
-        "vessel in the cargo-fit class, with reference-rate total cost "
+        f"{preferred_vessel} was manually selected and is compatible with the "
+        "cargo-fit class, with reference-rate total cost "
         f"${selected_reference['Total Cost ($)']:,.0f}."
     )
 else:
     vessel_rationale = (
-        f"{preferred_vessel} was auto-selected as the lowest-cost compatible "
-        "option, although its cargo fit is sub-optimal; reference-rate total "
+        f"{preferred_vessel} was manually selected as a compatible option, "
+        "although its cargo fit is sub-optimal; reference-rate total "
         f"cost was ${selected_reference['Total Cost ($)']:,.0f}."
     )
 
-ensemble_mae = float(
+global_model_mae = float(
     forecast_result["metrics"].loc[
-        forecast_result["metrics"]["Model"].eq("Ensemble (Avg 3)"),
+        forecast_result["metrics"]["Model"].eq("Global Freight Model"),
         "Holdout MAE ($/MT)",
     ].iloc[0]
 )
@@ -534,7 +561,7 @@ insight_context = {
     "forecast_model": forecast_result["forecast_model"],
     "beats_baseline": forecast_result["beats_baseline"],
     "baseline_mae": forecast_result["baseline_mae"],
-    "ensemble_mae": ensemble_mae,
+    "global_model_mae": global_model_mae,
     "risk_level": combined_risk,
     "volatility_pct": forecast_result["volatility_pct"],
     "weather_risk": weather["weather_risk"],
@@ -557,16 +584,174 @@ insight_context_key = hashlib.sha256(
     json.dumps(insight_context, sort_keys=True, default=str).encode("utf-8")
 ).hexdigest()
 
-optimization_tab, accuracy_tab, mitigation_tab, insights_tab = st.tabs(
+with left_col:
+    st.subheader("Recommended action")
+    action_context = (
+        f"Route: {origin} to {destination} | Cargo: {cargo} | "
+        f"Cargo commodity 30-day change: "
+        f"{forecast_result['cargo_30d_ret']:+.2f}% | "
+        f"Bunker 30-day change: {forecast_result['bunker_30d_ret']:+.2f}% | "
+        f"Port congestion: {forecast_result['congestion_idx']:.0%} | "
+        f"Weather risk: {weather['weather_risk']}.\n\n"
+    )
+    weather_notice = (
+        f" Open-Meteo indicates {weather['weather_risk'].lower()} weather risk; "
+        "confirm safe routing and allow schedule slack."
+        if weather["weather_risk"] in {"HIGH", "MODERATE"}
+        else ""
+    )
+    if forecast_result["entry_signal"].startswith("LOCK IN / HEDGE"):
+        st.success(
+            action_context
+            + "Consider fixing cover now. "
+            + forecast_result["entry_reason"]
+            + weather_notice,
+            title=forecast_result["entry_signal"],
+            icon=":material/trending_up:",
+        )
+    elif forecast_result["entry_signal"].startswith("FAVOR SPOT EXPOSURE"):
+        st.info(
+            action_context
+            + "Favor spot exposure and defer longer-dated cover where "
+            "operationally acceptable. "
+            + forecast_result["entry_reason"]
+            + weather_notice,
+            title=forecast_result["entry_signal"],
+            icon=":material/trending_down:",
+        )
+    else:
+        st.info(
+            action_context
+            + "Consider a 50/50 split between contract and spot cover to balance "
+            "rate exposure. "
+            + forecast_result["entry_reason"]
+            + weather_notice,
+            title=forecast_result["entry_signal"],
+            icon=":material/balance:",
+        )
+
+    spot_exposure = forecast_result["current_rate"] * cargo_mt
+    forecast_spot_exposure = forecast_result["avg_future_rate"] * cargo_mt
+    exposure_change = forecast_spot_exposure - spot_exposure
+    st.markdown("**Contract vs. spot exposure for selected cargo**")
+    exposure_columns = st.columns(3)
+    exposure_columns[0].metric(
+        "Contract at current estimate",
+        _format_usd(spot_exposure),
+        border=True,
+    )
+    exposure_columns[1].metric(
+        "Spot at average forecast",
+        _format_usd(forecast_spot_exposure),
+        border=True,
+    )
+    exposure_columns[2].metric(
+        "Forecast exposure change",
+        f"{'-' if exposure_change < 0 else '+'}{_format_usd(abs(exposure_change))}",
+        delta="Forecast minus current contract",
+        delta_color="off",
+        border=True,
+    )
+    st.caption(
+        "Exposure is an indicative rate multiplied by cargo; it excludes port, "
+        "fuel, financing, and other voyage costs."
+    )
+
+    st.subheader("Freight-rate outlook")
+    st.plotly_chart(
+        figure,
+        width="stretch",
+        alt=(
+            f"Historical freight rate over the last 180 days and a dashed "
+            f"{horizon_days}-day global model forecast with its holdout-MAE range"
+        ),
+    )
+
+with right_col:
+    with st.container(border=True):
+        st.subheader("Route summary")
+        st.markdown(f"**{origin} to {destination}**")
+        st.caption(f"{cargo} · {cargo_mt:,.0f} MT · {horizon_days}-day outlook")
+        st.caption(
+            f"Source: {source_name} | {len(market_data):,} daily rows | "
+            f"yfinance macro proxies: {macro_status} | Weather: {weather['status']}"
+        )
+
+    with st.container(border=True):
+        st.subheader("Vessel & cargo snapshot")
+        st.metric("Selected vessel type", recommended_vessel, border=True)
+        st.caption(
+            f"Optimizer's preferred vessel: {selected_vessel or 'None compatible'}"
+        )
+        st.caption(vessel_rationale)
+        st.metric("Idle scenario status", idle_status, border=True)
+        st.caption(
+            f"Cargo stowage factor: {CARGO_TYPES[cargo]['stowage_m3_mt']:.2f} m³/MT"
+        )
+
+    with st.container(border=True):
+        st.subheader("AI Insights")
+        st.caption(
+            "Generate an on-demand chartering briefing. Gemini is optional; local "
+            "smart analytics remain available without an API key."
+        )
+        if st.button(
+            "Generate AI Insights",
+            icon=":material/auto_awesome:",
+            key="generate_ai_insights",
+        ):
+            with st.spinner("Preparing the chartering briefing..."):
+                news_sentiment = _load_news_sentiment(cargo, destination)
+                ai_context = {
+                    **insight_context,
+                    "ensemble_mae": global_model_mae,
+                    **_news_insight_context(news_sentiment),
+                }
+                insight_text, engine_label = generate_ai_insights(ai_context)
+            st.session_state["ai_insights_result"] = {
+                "context_key": insight_context_key,
+                "text": insight_text,
+                "engine": engine_label,
+            }
+
+        saved_insights = st.session_state.get("ai_insights_result")
+        if (
+            isinstance(saved_insights, dict)
+            and saved_insights.get("context_key") == insight_context_key
+        ):
+            engine_label = saved_insights["engine"]
+            st.caption("Insight engine")
+            st.badge(
+                engine_label,
+                icon=(
+                    ":material/auto_awesome:"
+                    if engine_label == "Gemini AI (Live)"
+                    else ":material/analytics:"
+                ),
+                color="green" if engine_label == "Gemini AI (Live)" else "blue",
+            )
+            st.markdown(saved_insights["text"])
+        else:
+            st.info("Select **Generate AI Insights** to create the voyage briefing.")
+
+forecast_tab, optimization_tab, accuracy_tab, mitigation_tab, maintenance_tab = st.tabs(
     [
+        "Forecast Data Table",
         "Vessel Type Optimization",
-        "Model Accuracy (Walk-Forward)",
+        "Backtest / Model Accuracy",
         "Idle & Risk Mitigation",
-        "AI Insights",
+        "Model Maintenance",
     ],
     on_change="rerun",
     key="dashboard_tabs",
 )
+
+with forecast_tab:
+    st.dataframe(
+        forecast_df,
+        hide_index=True,
+        alt="Daily global-model freight rate forecast with lower and upper bounds",
+    )
 
 with optimization_tab:
     st.caption(
@@ -613,8 +798,8 @@ with optimization_tab:
 with accuracy_tab:
     st.caption(
         "Walk-forward validation uses three chronological folds within the "
-        "training period, purged by the forecast horizon; holdout labels are "
-        "split chronologically by target date. Ridge drives the projected path; "
+        "training period. Holdout labels are split chronologically by target "
+        "date. The global model drives the projected path; "
         "accuracy is 100 minus holdout MAPE."
     )
     selected_accuracy = float(
@@ -797,48 +982,8 @@ with mitigation_tab:
         f"CV ({forecast_result['risk_level']} risk)."
     )
 
-with insights_tab:
-    st.caption(
-        "Generate an on-demand chartering briefing. Gemini is optional; local "
-        "smart analytics remain available without an API key."
-    )
-    if st.button(
-        "Generate AI Insights",
-        icon=":material/auto_awesome:",
-        key="generate_ai_insights",
-    ):
-        with st.spinner("Preparing the chartering briefing..."):
-            news_sentiment = _load_news_sentiment(cargo, destination)
-            ai_context = {
-                **insight_context,
-                **_news_insight_context(news_sentiment),
-            }
-            insight_text, engine_label = generate_ai_insights(ai_context)
-        st.session_state["ai_insights_result"] = {
-            "context_key": insight_context_key,
-            "text": insight_text,
-            "engine": engine_label,
-        }
-
-    saved_insights = st.session_state.get("ai_insights_result")
-    if (
-        isinstance(saved_insights, dict)
-        and saved_insights.get("context_key") == insight_context_key
-    ):
-        engine_label = saved_insights["engine"]
-        st.caption("Insight engine")
-        st.badge(
-            engine_label,
-            icon=(
-                ":material/auto_awesome:"
-                if engine_label == "Gemini AI (Live)"
-                else ":material/analytics:"
-            ),
-            color="green" if engine_label == "Gemini AI (Live)" else "blue",
-        )
-        st.markdown(saved_insights["text"])
-    else:
-        st.info("Select **Generate AI Insights** to create the voyage briefing.")
+with maintenance_tab:
+    _render_model_maintenance()
 
 st.caption(
     "Decision support only. Forecasts and cost estimates are indicative, not "
